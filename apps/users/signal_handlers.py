@@ -333,3 +333,26 @@ def sync_oauth2_user_groups(user, group_names):
         )
     ]
     transaction.on_commit(lambda: cache.delete_many(cache_keys), robust=True)
+
+
+# patch(hyper-jumpserver): 管理员通过用户接口写入的公钥只存放在 User.public_key，
+# 而登录校验（User.check_public_key）只查 SSHKey。这里把公钥同步成一条 SSHKey，
+# 使 PATCH /api/v1/users/users/<id>/ {"public_key": ...} 导入的公钥可用于 SSH 密钥登录。
+# 纯追加，不改上游已有代码；升级时把本函数追加到新版同名文件末尾即可。
+@receiver(post_save, sender=User)
+def on_user_save_import_public_key(sender, instance: User, **kwargs):
+    public_key = (instance.public_key or '').strip()
+    if not public_key:
+        return
+
+    from authentication.models import SSHKey
+
+    key_md5 = User.get_public_key_md5(public_key)
+    if not key_md5:
+        logger.warning('User `%s` public key is invalid, skip importing', instance.username)
+        return
+    if any(User.get_public_key_md5(k.public_key) == key_md5 for k in instance.ssh_keys.all()):
+        return
+    SSHKey.objects.create(
+        user=instance, name='imported', public_key=public_key, is_active=True
+    )
